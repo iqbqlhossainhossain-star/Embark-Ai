@@ -27,10 +27,10 @@ const createTasks                    = require('./tasks')
 const createPositionGuard            = require('./positionGuard')
 
 // ── Configuration via env ─────────────────────────────────────────────────────
-const BOT_NAME    = process.env.BOT_NAME    || 'Ember'
-const SERVER_HOST = process.env.SERVER_HOST || 'localhost'
-const SERVER_PORT = parseInt(process.env.SERVER_PORT || '25565', 10)
-const MC_VERSION  = process.env.MC_VERSION  || '1.21.4'
+const BOT_NAME    = process.env.BOT_NAME    || 'goodkid'
+const SERVER_HOST = process.env.SERVER_HOST || 'thevoid.joinmc.world'
+const SERVER_PORT = 26242
+const MC_VERSION  = process.env.MC_VERSION  || '1.20.1'
 
 const bot = mineflayer.createBot({
   host:     SERVER_HOST,
