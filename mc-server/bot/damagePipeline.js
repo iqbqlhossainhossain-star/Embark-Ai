@@ -38,12 +38,15 @@ module.exports = function createDamagePipeline(deps) {
     getLastEnvScan,                      // () => lastEnvScan (mutable in bot.js)
     isTaskBusy,                          // () => taskBusy (mutable in bot.js)
     replaceTask,
-    safeChat, safeFloor, isValidVec,
+    safeFloor, isValidVec,
     getPlayer,
     bumpAnger, ANGER_HIT, ANGER_ATTACK_LEVEL,
     HAZARD_BLOCKS, HOSTILE_MOB_NAMES, BOT_NAME,
     tasks,                               // { taskAttackPlayer, taskAttackMobs, taskFlee, taskEvadeHazard }
   } = deps
+
+  // Silence all combat narration ("Fighting back.", "Stop hitting me", etc.)
+  const safeChat = () => {}
 
   const { taskAttackPlayer, taskAttackMobs, taskFlee, taskEvadeHazard } = tasks
 
