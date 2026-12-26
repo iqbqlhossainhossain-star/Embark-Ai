@@ -19,7 +19,6 @@ const { HOSTILE_MOB_NAMES } = require('./state')
 module.exports = function createTasks(deps) {
   const {
     bot, log, state, memory, movement, liveness,
-    safeChat,
     safeDig, safeCraft, safeEquip, safeConsume, safePlaceBlock, safeAttack,
     navNear, awaitValidPosition,
     isValidVec, isFiniteNum, safeFloor, safeNormalize2D,
@@ -28,6 +27,9 @@ module.exports = function createTasks(deps) {
     BOT_NAME,
     getLastEnvScan, getEnvPerception, getLocomotionRecovery,
   } = deps
+
+  // Silence all task narration ("Got wood.", "Fighting zombie.", etc.)
+  const safeChat = () => {}
 
   // ── Shared item-name constants / helpers ─────────────────────────────────────
 
@@ -230,9 +232,9 @@ module.exports = function createTasks(deps) {
   }
 
   async function taskGatherWood() {
-    const ids = logIds()
+        const ids = logIds()
     const logBlock = bot.findBlock({ matching: ids, maxDistance: 50 })
-    if (!logBlock) { safeChat('No trees in range.'); return }
+    if (!logBlock) { return }
     const creative = bot.game?.gameMode === 'creative'
     console.log(`[${BOT_NAME}] Chopping log at ${logBlock.position}${creative ? ' (creative)' : ''}`)
     await navNear(logBlock.position.x, logBlock.position.y, logBlock.position.z, 2)
@@ -243,24 +245,23 @@ module.exports = function createTasks(deps) {
         // Survival: step into the drop so the item entity is auto-collected
         await new Promise(r => setTimeout(r, 300))
         try { await navNear(logBlock.position.x, logBlock.position.y, logBlock.position.z, 0) } catch {}
-        safeChat('Got wood.')
+        // safeChat('Got wood.')
         rememberEvent(memory, 'gathered_wood', {})
       } else {
-        safeChat('Cleared.')
+        // safeChat('Cleared.')
       }
     }
   }
 
   async function taskCraftPlanks() {
     const logs = bot.inventory.items().filter(i => LOG_NAMES.includes(i.name))
-    if (!logs.length) { safeChat('No logs to convert.'); return }
+    if (!logs.length) { return }
 
     let totalCrafted = 0
     for (const logItem of logs) {
       const plankName = logItem.name.replace('_log', '_planks')
       const plankId = bot.registry.itemsByName[plankName]?.id
       if (!plankId) continue
-
       const recipes = bot.recipesFor(plankId, null, 1, null)
       if (!recipes.length) continue
 
