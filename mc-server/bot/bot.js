@@ -64,26 +64,7 @@ let taskBusy      = false
 // ─────────────────────────────────────────────────────────────────────────────
 // TASK OWNERSHIP — token-discipline lifecycle
 // ─────────────────────────────────────────────────────────────────────────────
-//
-// Each runTask() invocation mints a Symbol — its ownership token — stored in
-// `currentTaskToken`. Per-task state (watchdog handle, goal name, start time)
-// lives in `currentTaskContext`. Every deferred callback (catch, finally,
-// watchdog, retry timer) verifies via `isOwner(myToken)` that it is still the
-// active task before mutating any global state, pathfinder, pvp, or controls.
-//
-// When a task is replaced via `replaceTask()`, the old token is superseded
-// atomically (single synchronous block — JS is single-threaded, no race).
-// The old task's pending Promise will resolve later, but its callbacks see
-// they are no longer the owner and become observational-only — they cannot
-// corrupt the new task's globals, watchdog, or movement state.
-//
-// This is the architectural fix for the canonical livelock where an old
-// task's deferred cleanup would clear the new task's watchdog and taskBusy.
-//
-// Invariant: if currentTaskToken === T, then currentTaskContext.token === T
-//            and taskBusy === true. If currentTaskToken === null, taskBusy
-//            should be false. Both are restored in cancelCurrentTask().
-//
+
 let currentTaskToken   = null
 let currentTaskContext = null   // { token, goalName, startedAt, silent, watchdog }
 
@@ -97,30 +78,21 @@ const isOwner = (token) => currentTaskToken === token
 
 // ─────────────────────────────────────────────────────────────────────────────
 // VECTOR SAFETY LAYER
-// Every coordinate that flows into the pathfinder must pass through these.
-// The pathfinder rejects NaN, but only AFTER it has been called — by that
-// point the task has already started, the watchdog is running, and the
-// failure mode is a 15-second timeout. These helpers make NaN impossible
-// to construct in the first place.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const VEC_EPSILON = 1e-6
 
 const isFiniteNum = (n) => typeof n === 'number' && Number.isFinite(n)
 
-// True iff v has finite x, y, z. Works on Vec3, plain objects, or null/undefined.
 function isValidVec(v) {
   return v != null && isFiniteNum(v.x) && isFiniteNum(v.y) && isFiniteNum(v.z)
 }
 
-// Returns { x, y, z } with floored coords, or null if any coord is invalid.
 function safeFloor(v) {
   if (!isValidVec(v)) return null
   return { x: Math.floor(v.x), y: Math.floor(v.y), z: Math.floor(v.z) }
 }
 
-// Normalise a 2D direction. Returns { dx, dz } with magnitude 1.
-// Falls back to a random unit direction if input is invalid or zero-length.
 function safeNormalize2D(dx, dz) {
   if (!isFiniteNum(dx) || !isFiniteNum(dz)) {
     const a = Math.random() * Math.PI * 2
@@ -134,11 +106,8 @@ function safeNormalize2D(dx, dz) {
   return { dx: dx / len, dz: dz / len, fallback: null }
 }
 
-// Wait until bot.entity.position has finite x,y,z. Resolves with the position,
-// or rejects on timeout. Used by every task that reads the bot's current position.
 async function awaitValidPosition(timeoutMs = 2000) {
   const start = Date.now()
-  // Fast path: position is already valid
   if (isValidVec(bot.entity?.position)) return bot.entity.position
   while (Date.now() - start < timeoutMs) {
     await new Promise(r => setTimeout(r, 80))
@@ -147,7 +116,7 @@ async function awaitValidPosition(timeoutMs = 2000) {
   throw new Error(`bot position invalid for ${timeoutMs}ms (post-teleport / pre-spawn race)`)
 }
 
-// ── Utility: rate-limited chat queue (Spigot kicks on >4 msgs in 0.5s) ────────
+// ── Utility: rate-limited chat queue ──────────────────────────────────────────
 const chatQueue = []
 let   chatBusy  = false
 
@@ -180,8 +149,6 @@ bot.once('spawn', async () => {
     log.info('recovery_chain_active', { chainId: RECOVERY_CHAIN_ID })
   }
 
-  // Bring up the long-lived components before the (slow) LLM connectivity check so the
-  // damage pipeline's entityHurt/health listeners + classifier are live from spawn.
   recoveryEngine = createRecoveryEngine({
     bot, movement, state, log,
     getTaskContext: () => ({ taskBusy, currentTaskToken }),
@@ -207,7 +174,7 @@ bot.once('spawn', async () => {
     getPlayer,
     bumpAnger, ANGER_HIT, ANGER_ATTACK_LEVEL,
     HAZARD_BLOCKS, HOSTILE_MOB_NAMES, BOT_NAME,
-    tasks,  // damagePipeline destructures the 4 it needs (attack player/mobs, flee, evade)
+    tasks,
   })
 
   llmEnabled = await checkOllama()
@@ -229,8 +196,6 @@ bot.once('spawn', async () => {
   createFatalDesyncRecovery(bot, liveness, log, (ctx) => recoveryEngine.report('DESYNC', ctx))
   createPositionGuard(bot, liveness, log, recoveryEngine)
 
-  // Post-spawn integrity check: confirm entity liveness reaches LIVE_VALID within 30s.
-  // A failure here means position/entity data never arrived — likely a login-phase desync.
   const integrityStart = Date.now()
   const integrityCheck = setInterval(() => {
     if (liveness.getState() === 'LIVE_VALID') {
@@ -251,27 +216,19 @@ bot.once('spawn', async () => {
 })
 
 // ── Reconciliation Watchdog ──────────────────────────────────────────────────
-// Every 5 seconds, verify the bot's actual state matches its declared state.
-// Forcibly re-syncs if any inconsistency is found:
-//   - goal === 'following' but pathfinder has no active goal
-//   - goal === 'attacking' but pvp is not engaged
-//   - state has a followTarget but goal is idle (handled by agent loop's auto-resume too)
-//   - taskBusy stuck true with no watchdog
 let recoveryAttempts    = 0
-let recoveryEngine      = null  // initialized in spawn handler after task functions are available
-let envPerception       = null  // initialized in spawn handler
-let locomotionRecovery  = null  // initialized in spawn handler
-let damagePipeline      = null  // initialized in spawn handler
+let recoveryEngine      = null
+let envPerception       = null
+let locomotionRecovery  = null
+let damagePipeline      = null
 
-// Last full environment scan — refreshed every PERCEPTION_INTERVAL_MS
 let lastEnvScan         = null
-const PERCEPTION_INTERVAL_MS = 3000  // scan every 3s; scanning is cheap (local blockAt calls)
+const PERCEPTION_INTERVAL_MS = 3000
 
 function startReconciliationWatchdog() {
   setInterval(() => {
     const findings = []
 
-    // Check 1: following goal but no active path
     if (state.goal === 'following' && state.followTarget) {
       if (!movement.isActive()) {
         findings.push('following_no_path')
@@ -286,17 +243,12 @@ function startReconciliationWatchdog() {
       }
     }
 
-    // Check 2: taskBusy true but no current task context → orphaned
-    // (Should be impossible under token discipline; defensive paranoia.)
     if (taskBusy && !currentTaskContext) {
       findings.push('orphaned_taskBusy')
       taskBusy = false
       setGoal(state.followTarget ? 'following' : 'idle', { source: 'reconciliation', reason: 'orphan_reset' })
       recoveryAttempts++
     }
-
-    // Check 3: idle with no follow target after a while → reset emotion
-    // (No-op for now; future: re-run autonomous planner)
 
     if (findings.length > 0) {
       log.warn('reconcile_corrected', { findings, recoveryAttempts })
@@ -306,20 +258,11 @@ function startReconciliationWatchdog() {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FREEZE FORENSICS
-// Periodic stuck-detection + freeze snapshot dumper.
-// Fires `freeze_snapshot` log entry with full runtime state when:
-//   - a task has been running > FREEZE_SNAPSHOT_TASK_AGE_MS, OR
-//   - position has been invalid for > FREEZE_SNAPSHOT_POS_INVALID_MS
-// Desync→reconnect is NOT handled here: fatalDesyncRecovery.js owns that decision
-// (it reconnects as soon as liveness.isDesynced() flips true). This loop is purely
-// observational.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const FREEZE_SNAPSHOT_TASK_AGE_MS    = 30000  // task running >30s with no completion
-const FREEZE_SNAPSHOT_POS_INVALID_MS = 3000   // position invalid >3s
+const FREEZE_SNAPSHOT_TASK_AGE_MS    = 30000
+const FREEZE_SNAPSHOT_POS_INVALID_MS = 3000
 
-// Freeze taxonomy — classify what kind of failure a freeze snapshot represents.
-// Returns a string tag used to route postmortem analysis.
 function classifyFreeze(s) {
   if (s.livenessState === 'LIVE_FATAL' || s.livenessState === 'LIVE_RECOVERING') return 'entity_desync'
   if (s.taskBusy && !s.currentTaskGoal) return 'runtime_corruption'
@@ -331,7 +274,7 @@ function classifyFreeze(s) {
 }
 
 let lastFreezeSnapshotAt    = 0
-const FREEZE_SNAPSHOT_INTERVAL_MS = 5000  // don't spam
+const FREEZE_SNAPSHOT_INTERVAL_MS = 5000
 
 function buildFreezeSnapshot(reason) {
   const now = Date.now()
@@ -343,59 +286,40 @@ function buildFreezeSnapshot(reason) {
 
   const snapshot = {
     reason,
-    // Task state
     currentTaskGoal:  ctx?.goalName || null,
     taskAgeMs:        ctx ? now - ctx.startedAt : null,
     taskTokenStr:     ctx?.token ? String(ctx.token).slice(0, 80) : null,
     taskBusy,
     watchdogActive:   !!ctx?.watchdog,
-
-    // Goal state
     goal:             state.goal,
     followTarget:     state.followTarget,
-
-    // Damage state
     damageState:         damagePipeline?.getDamageState() ?? 'safe',
     damageWindowSize:    damagePipeline?.getDamageWindowSize() ?? 0,
     msSinceLastReaction: damagePipeline ? now - damagePipeline.getLastReactionAt() : null,
-
-    // Pathfinder
     pathActive:       !!bot.pathfinder?.goal,
     isMoving:         !!bot.pathfinder?.isMoving?.(),
     activeGotoCount:  activeGotos.size,
     oldestGotoAgeMs:  oldestGoto ? now - oldestGoto : null,
-
-    // Position liveness
     livePosValid:     isValidVec(livePos),
     livePosRaw:       livePos ? { x: livePos.x, y: livePos.y, z: livePos.z } : null,
     cachedPos:        liveness.getCachedPos(),
     posInvalidMs:     liveness.getInvalidMs() || null,
     livenessState:    liveness.getState(),
-
-    // Physics liveness
     onGround:         !!bot.entity?.onGround,
     inWater:          !!bot.entity?.isInWater,
     inLava:           !!bot.entity?.isInLava,
     velocity:         isValidVec(bot.entity?.velocity)
       ? { x: bot.entity.velocity.x, y: bot.entity.velocity.y, z: bot.entity.velocity.z }
       : null,
-
-    // World liveness
     dimension:        bot.game?.dimension || null,
     hp:               bot.health,
     food:             bot.food,
-
-    // Recovery state
     recoveryState:    recoveryEngine?.getState() || null,
     movementOwner:    movement.getOwner(),
-
-    // Environmental perception
     envRisk:          lastEnvScan?.locomotionRisk ?? null,
     envStuckClass:    lastEnvScan?.stuckClass     ?? null,
     envHazards:       lastEnvScan?.hazardSummary  ?? null,
     envIsEnclosed:    lastEnvScan?.isEnclosed      ?? null,
-
-    // Tracing
     cid: ctx?.correlationId || null,
   }
   snapshot.freezeClass = classifyFreeze(snapshot)
@@ -407,14 +331,10 @@ function startFreezeForensics() {
     const now = Date.now()
     const ctx = currentTaskContext
 
-    // Condition 1: task running too long
     const taskTooOld = ctx && (now - ctx.startedAt) > FREEZE_SNAPSHOT_TASK_AGE_MS
-
-    // Condition 2: position invalid too long — use liveness monitor as source of truth
     const posInvalidMs = liveness.getInvalidMs()
     const posInvalidLong = posInvalidMs > FREEZE_SNAPSHOT_POS_INVALID_MS
 
-    // Snapshot (rate-limited)
     if ((taskTooOld || posInvalidLong) && (now - lastFreezeSnapshotAt) > FREEZE_SNAPSHOT_INTERVAL_MS) {
       const reason = taskTooOld && posInvalidLong ? 'task_old_and_pos_invalid'
                    : taskTooOld                   ? 'task_old'
@@ -426,9 +346,6 @@ function startFreezeForensics() {
 }
 
 // ── Environmental Hazards ────────────────────────────────────────────────────
-// Blocks that damage the bot just by being adjacent / inside / on top of them.
-// Used by Movements.blocksToAvoid (makeMovements) and passed to the damage pipeline
-// (findNearbyHazard / unknown-damage branch live in damagePipeline.js).
 const HAZARD_BLOCKS = new Set([
   'cactus', 'fire', 'soul_fire', 'lava', 'magma_block',
   'sweet_berry_bush', 'wither_rose', 'powder_snow',
@@ -436,16 +353,11 @@ const HAZARD_BLOCKS = new Set([
 ])
 
 // ── Anger / Defense System ────────────────────────────────────────────────────
-
-// Tuned for "forgive accidents, escalate on intent":
-//   1 accidental hit  → anger 2.5  (no attack, decays in ~5s)
-//   2 hits in 5 sec   → anger 5    (attack threshold)
-//   1 insult + 1 hit  → anger 3.5  (still no attack)
 const ANGER_INSULT       = 1
 const ANGER_HIT          = 2.5
 const ANGER_THRESHOLD    = 3
 const ANGER_ATTACK_LEVEL = 5
-const ANGER_DECAY_PER_S  = 0.5  // 10× faster — accidents are forgotten in seconds
+const ANGER_DECAY_PER_S  = 0.5
 
 function bumpAnger(username, amount, reason) {
   const rec = anger.get(username) || { level: 0, count: 0, lastAt: 0 }
@@ -476,45 +388,34 @@ function maybeAttackForAnger(username) {
   const player = bot.players[username]
   if (!player?.entity) return false
 
-  safeChat(`That's it, ${username}. I warned you.`)
+  // safeChat(`That's it, ${username}. I warned you.`)
   replaceTask('attacking', () => tasks.taskAttackPlayer(player.entity, username))
   return true
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DAMAGE PIPELINE lives in damagePipeline.js — created in the spawn handler as
-// `damagePipeline`. It owns the entityHurt/health listeners and the 500ms
-// classifier. bot.js keeps death/respawn/forcedMove (mixed concerns) below and
-// calls damagePipeline.flushDamageState() from respawn/forcedMove.
+// DAMAGE PIPELINE & LIFE EVENTS
 // ─────────────────────────────────────────────────────────────────────────────
 
 bot.on('death', () => {
   log.warn('died', { lastGoal: state.goal })
-  safeChat('I died. Respawning...')
-  cancelCurrentTask()  // releases ownership, stops movement, sets goal=idle
+  // safeChat('I died. Respawning...')
+  cancelCurrentTask()
   state.followTarget = null
-  // health/food will re-sync from server on next tick after respawn
 })
 
 bot.on('respawn', () => {
   log.info('respawned', { pos: safeFloor(bot.entity?.position) })
-  // Discard any damage events from the pre-respawn life — they refer to a stale world.
   damagePipeline?.flushDamageState()
-  safeChat("I'm back. That hurt.")
+  // safeChat("I'm back. That hurt.")
 })
 
-// Server teleported the bot (e.g. /tp, /spawn, plugin teleport). Position is briefly
-// invalid (NaN x/z) until the new position packet arrives. Flush stale state so
-// damage events from the pre-teleport location don't leak into post-teleport reactions.
 bot.on('forcedMove', () => {
   log.info('teleported', {
     newPos: safeFloor(bot.entity?.position),
     valid: isValidVec(bot.entity?.position),
   })
   damagePipeline?.flushDamageState()
-  // The current task's path was for the OLD location — invalidate it atomically.
-  // cancelCurrentTask supersedes ownership; the task's microtask-deferred catch
-  // will see it lost ownership and skip cleanup, leaving us in clean idle state.
   cancelCurrentTask()
 })
 
@@ -522,41 +423,23 @@ bot.on('forcedMove', () => {
 // Task Runner — token-discipline lifecycle
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Stops the current task atomically and stops all movement.
-// After this returns: currentTaskToken=null, taskBusy=false, state.goal='idle'
-// (if it matched the cancelled task's goal). Pending callbacks of the cancelled
-// task will see they are no longer the owner and skip all global mutations.
-//
-// Use this to stop a task without starting a replacement. To swap tasks, use
-// `replaceTask` instead — it bundles cancel + start atomically.
 function cancelCurrentTask() {
   const oldCtx = currentTaskContext
-  // Supersede ownership BEFORE stopping movement, so that the old task's
-  // microtask-deferred catch handler (which the .stop() will trigger) sees
-  // it is no longer the owner.
   currentTaskToken   = null
   currentTaskContext = null
   if (oldCtx?.watchdog) clearTimeout(oldCtx.watchdog)
   if (oldCtx && state.goal === oldCtx.goalName) setGoal('idle', { source: 'cancel_task', token: oldCtx.token })
-  // Stop movement before clearing taskBusy so no runTask() call can slip through the
-  // `if (taskBusy) return false` guard while the old task's pathfinder/pvp is still
-  // unwinding. The old task's deferred catch handlers will see ownership lost and no-op.
   movement.forceStop('cancel')
   try { bot.pvp.stop() } catch {}
   bot.clearControlStates()
-  taskBusy = false  // cleared last: gate stays closed until all cleanup is done
+  taskBusy = false
 }
 
-// Atomic task replacement: cancel current task and start a new one.
-// The cancel + start runs in a single synchronous block, so the new task is
-// fully installed before any of the old task's Promise callbacks can fire.
 function replaceTask(goalName, fn, opts) {
   cancelCurrentTask()
   return runTask(goalName, fn, opts)
 }
 
-// When the user assigns Ember a new task while she's following, drop the follow
-// so the agent-loop auto-resume does not re-engage it after the task finishes.
 function interruptFollow() {
   if (!state.followTarget) return
   movement.stop('follow')
@@ -565,22 +448,17 @@ function interruptFollow() {
   log.info('follow_interrupted_by_task')
 }
 
-// Wrapper for fallbackCommand task dispatches: preempts follow, then runs the task.
 function taskCmd(goalName, fn, opts) {
   interruptFollow()
   return runTask(goalName, fn, opts)
 }
 
-// Track recent path failures by goal — repeated explore timeouts mean we're stuck.
-const taskFailureCounts = new Map()  // goalName -> consecutive failure count
+const taskFailureCounts = new Map()
 const EXPLORE_FAIL_THRESHOLD = 3
 
-// silent=true: log errors to console only, never to game chat (for autonomous tasks)
 function runTask(goalName, fn, { silent = false } = {}) {
   if (taskBusy) return false
 
-  // Per-task context — captured in closure so deferred callbacks reference
-  // their OWN watchdog/goal/start time, not whatever globals look like later.
   const myToken = Symbol(goalName)
   const myCtx = {
     token: myToken,
@@ -601,9 +479,9 @@ function runTask(goalName, fn, { silent = false } = {}) {
   log.info('task_start', { goal: goalName, silent, cid: myCtx.correlationId })
 
   myCtx.watchdog = setTimeout(() => {
-    if (!isOwner(myToken)) return  // superseded; observational-only
+    if (!isOwner(myToken)) return
     log.warn('task_watchdog_kill', { goal: goalName, durationMs: Date.now() - myCtx.startedAt, cid: myCtx.correlationId })
-    if (!silent) safeChat('Timed out. Resetting.')
+    // if (!silent) safeChat('Timed out. Resetting.')
     recoveryEngine.report('TASK_HUNG', { source: 'watchdog', goalName, cid: myCtx.correlationId })
   }, 90000)
 
@@ -618,17 +496,15 @@ function runTask(goalName, fn, { silent = false } = {}) {
   }).catch(err => {
     if (!isOwner(myToken)) {
       log.debug('task_error_stale', { goal: goalName, message: err.message })
-      return  // we were replaced; the new task owns globals now
+      return
     }
     log.error('task_error', { goal: goalName, message: err.message, durationMs: Date.now() - myCtx.startedAt, cid: myCtx.correlationId })
-    if (!silent) safeChat(`Error in ${goalName}: ${err.message.slice(0, 80)}`)
+    // if (!silent) safeChat(`Error in ${goalName}: ${err.message.slice(0, 80)}`)
 
-    // Stop movement — we're still owner, this is our cleanup
     movement.forceStop('task_error')
     try { bot.pvp.stop() } catch {}
     bot.clearControlStates()
 
-    // Track timeout streaks for stuck detection
     const isTimeout = /timeout|Took to long|stopped before/i.test(err.message || '')
     if (isTimeout) {
       const n = (taskFailureCounts.get(goalName) || 0) + 1
@@ -644,9 +520,8 @@ function runTask(goalName, fn, { silent = false } = {}) {
   }).finally(() => {
     if (!isOwner(myToken)) {
       log.debug('task_finally_stale', { goal: goalName })
-      return  // we were replaced; the new task owns globals now
+      return
     }
-    // We're still owner — release ownership and clean up our state.
     if (myCtx.watchdog) { clearTimeout(myCtx.watchdog); myCtx.watchdog = null }
     currentTaskToken     = null
     currentTaskContext   = null
@@ -661,22 +536,16 @@ function runTask(goalName, fn, { silent = false } = {}) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-// (LOG_NAMES / PLANK_NAMES / logIds / plankIds / countInInv moved to tasks.js)
-
-// Build a fully-configured Movements instance. Allows digging through
-// obstacles and placing blocks for scaffolding, while protecting our own infra
-// (crafting tables, chests, doors). Used by every navigation call.
 function makeMovements() {
   const m = new Movements(bot)
-  m.canDig = true                  // break blocks if path requires it
-  m.canOpenDoors = true            // navigate through doors instead of around
-  m.allowParkour = false           // don't risk gap-jumps that frequently fail
+  m.canDig = true
+  m.canOpenDoors = true
+  m.allowParkour = false
   m.allowSprinting = true
-  m.allow1by1towers = true         // pillar up when needed
-  m.maxDropDown = 4                // tolerate small falls
-  m.infiniteLiquidDropdownDistance = false  // don't drop into deep water
+  m.allow1by1towers = true
+  m.maxDropDown = 4
+  m.infiniteLiquidDropdownDistance = false
 
-  // Don't break our own infrastructure while pathing through it
   const protect = ['crafting_table', 'chest', 'furnace', 'bed',
                    'oak_door', 'spruce_door', 'birch_door', 'jungle_door', 'acacia_door', 'dark_oak_door',
                    'oak_trapdoor', 'spruce_trapdoor']
@@ -685,9 +554,6 @@ function makeMovements() {
     if (id != null) m.blocksCantBreak.add(id)
   }
 
-  // Route AROUND damage-dealing blocks AND don't dig them.
-  // (Pathfinder's blocksToAvoid: A* refuses to step into these.
-  //  blocksCantBreak: A* won't propose breaking these to clear a path.)
   for (const name of HAZARD_BLOCKS) {
     const id = bot.registry.blocksByName[name]?.id
     if (id == null) continue
@@ -695,8 +561,6 @@ function makeMovements() {
     if (m.blocksCantBreak) m.blocksCantBreak.add(id)
   }
 
-  // Scaffolding blocks the bot can place to traverse gaps / climb out of holes.
-  // Use any plank, dirt, cobblestone, or sand we have.
   const scaffoldNames = [
     'dirt', 'cobblestone', 'cobbled_deepslate', 'sand', 'gravel', 'netherrack',
     'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks',
@@ -705,7 +569,6 @@ function makeMovements() {
   const scaffoldIds = scaffoldNames
     .map(n => bot.registry.itemsByName[n]?.id)
     .filter(id => id != null)
-  // mineflayer-pathfinder field has a typo — set both names to be safe
   if (scaffoldIds.length > 0) {
     m.scafoldingBlocks = scaffoldIds
     m.scaffoldingBlocks = scaffoldIds
@@ -714,12 +577,9 @@ function makeMovements() {
   return m
 }
 
-// Goto lifecycle tracking — assigns each goto() call a unique id and logs
-// start / resolve / reject / stale-resolve. Useful for forensic analysis
-// of pathfinder hangs and stuck-after-cancellation behaviours.
 let nextGotoId = 0
-let correlationCounter = 0  // monotonic; shared across tasks, goto, recovery, damage
-const activeGotos = new Map()  // id -> { id, startedAt, token, taskGoal, target }
+let correlationCounter = 0
+const activeGotos = new Map()
 
 async function navNear(x, y, z, range = 3, priority = movement.PRIORITY.NORMAL) {
   if (isNaN(x) || isNaN(y) || isNaN(z)) throw new Error(`invalid position (${x},${y},${z}) — bot not ready`)
@@ -755,10 +615,6 @@ async function navNear(x, y, z, range = 3, priority = movement.PRIORITY.NORMAL) 
   }
 }
 
-// All taskXxx bodies + their item/craft/build helpers live in tasks.js (Fix 9 Step 2).
-// createTasks(...) binds them to deps; bot.js calls them via tasks.taskXxx. The task
-// runner (runTask/replaceTask/cancelCurrentTask), navNear, makeMovements and goto
-// tracking stay here — tasks receive navNear as a dependency.
 const tasks = createTasks({
   bot, log, state, memory, movement, liveness,
   safeChat,
@@ -784,8 +640,6 @@ function tryAutonomous() {
   if (state.idleTicks < IDLE_THRESHOLD) return
   state.idleTicks = 0
 
-  // Escape pre-empts everything else: if we're way underground and not doing anything
-  // intentional, get back to the surface before anything else.
   const myY = bot.entity?.position?.y
   if (myY != null && !isNaN(myY) && myY < 55) {
     log.info('autonomous_escape', { y: Math.floor(myY) })
@@ -798,8 +652,7 @@ function tryAutonomous() {
 
   if (choice) {
     log.debug('autonomous_choice', { action: choice.action, target: choice.target })
-    // Narrate only 1-in-4 times to avoid chat spam — actions speak louder than words
-    if (Math.random() < 0.25) safeChat(choice.say)
+    // if (Math.random() < 0.25) safeChat(choice.say)
     if      (choice.action === 'explore')       runTask('exploring',  tasks.taskExplore,     { silent: true })
     else if (choice.action === 'gather_wood')   runTask('gathering',  tasks.taskGatherWood,  { silent: true })
     else if (choice.action === 'craft_planks')  runTask('crafting',   tasks.taskCraftPlanks, { silent: true })
@@ -807,17 +660,9 @@ function tryAutonomous() {
     else if (choice.action === 'attack_mobs')   runTask('attacking',  tasks.taskAttackMobs)
     else if (choice.action === 'collect_items') runTask('collecting', tasks.taskCollectNearby, { silent: true })
   }
-  // No ambient narration — silent observation avoids chat spam
 }
 
-// ── Activity Watchdog ────────────────────────────────────────────────────────
-// Detects when the bot has been silently inactive for too long and force-resets
-// state so autonomous behavior can resume. Different from the per-task watchdog:
-// this catches "everything completed normally but bot is now stuck doing nothing".
-
 // ── Health Beacon (10s) ───────────────────────────────────────────────────────
-// Continuous runtime health timeline for postmortem reconstruction.
-// Promotes the edge-only freeze_snapshot into an always-on pulse.
 
 function startHealthBeacon() {
   setInterval(() => {
@@ -846,9 +691,6 @@ function startHealthBeacon() {
 }
 
 // ── Perception Loop ───────────────────────────────────────────────────────────
-// Continuously refreshes lastEnvScan so it is available to tasks, the LLM,
-// freeze forensics, and recovery without blocking event loop with repeated scans.
-// Also fires automatic hazard escape when in critical danger and not already busy.
 
 const LAVA_ESCAPE_COOLDOWN_MS = 8000
 let lastLavaEscapeAt = 0
@@ -863,10 +705,8 @@ function startPerceptionLoop() {
       return
     }
 
-    // Don't act on an invalid scan — position is NaN/null, all block reads were junk.
     if (!lastEnvScan.valid) return
 
-    // Auto-trigger hazard escape when standing in lava and not already reacting
     if (lastEnvScan.feetBlock === 'lava' || lastEnvScan.headBlock === 'lava') {
       const now = Date.now()
       if (!taskBusy && now - lastLavaEscapeAt > LAVA_ESCAPE_COOLDOWN_MS) {
@@ -876,7 +716,6 @@ function startPerceptionLoop() {
       }
     }
 
-    // Log high-risk situations for postmortem visibility
     if (lastEnvScan.locomotionRisk >= 8) {
       log.warn('hazard_detected', {
         risk: lastEnvScan.locomotionRisk,
@@ -888,7 +727,7 @@ function startPerceptionLoop() {
   }, PERCEPTION_INTERVAL_MS)
 }
 
-const ACTIVITY_TIMEOUT_MS = 5 * 60 * 1000  // 5 minutes
+const ACTIVITY_TIMEOUT_MS = 5 * 60 * 1000
 const ACTIVITY_CHECK_INTERVAL_MS = 30 * 1000
 
 function startActivityWatchdog() {
@@ -896,7 +735,6 @@ function startActivityWatchdog() {
     const elapsed = Date.now() - state.lastActivityAt
     if (elapsed < ACTIVITY_TIMEOUT_MS) return
     if (taskBusy || state.goal === 'following' || state.goal === 'resting') {
-      // Active in some form — not actually idle
       state.lastActivityAt = Date.now()
       return
     }
@@ -906,8 +744,7 @@ function startActivityWatchdog() {
   }, ACTIVITY_CHECK_INTERVAL_MS)
 }
 
-
-// ── Threat Reaction Loop (auto-attack hostile mobs in range) ─────────────────
+// ── Threat Reaction Loop ──────────────────────────────────────────────────────
 
 function startThreatLoop() {
   setInterval(() => {
@@ -919,7 +756,7 @@ function startThreatLoop() {
       e.position.distanceTo(bot.entity.position) < 10
     )
     if (mob) {
-      safeChat(`${mob.name} is close. Engaging.`)
+      // safeChat(`${mob.name} is close. Engaging.`)
       runTask('attacking', () => tasks.taskAttackMobs())
     }
   }, 2500)
@@ -931,9 +768,6 @@ function startStateLoop() {
   const hpWatchdog = createHealthIntegrityWatchdog(
     bot, log,
     () => {
-      // Silent HP drain — the normal damage pipeline couldn't react. Report it; the
-      // arbiter routes: structurally-invalid position ⇒ DESYNC (reconnect, no maneuver
-      // can help); valid position ⇒ CRITICAL_HP (blind-survival sprint away).
       if (!isValidVec(bot.entity?.position)) {
         recoveryEngine.report('DESYNC', { source: 'silent_damage', hp: bot.health })
       } else {
@@ -944,49 +778,41 @@ function startStateLoop() {
   )
 
   setInterval(() => {
-    // HP-loss watchdog: detects silent damage when damage pipeline is blinded by NaN position
     hpWatchdog.tick()
 
-    // Sync from real Minecraft values — bot is a full player with actual HP and hunger
-    state.energy = Math.round((bot.health / 20) * 100)  // 0-100 from 0-20 HP
-    state.hunger = Math.round((bot.food   / 20) * 100)  // 0-100 from 0-20 food
+    state.energy = Math.round((bot.health / 20) * 100)
+    state.hunger = Math.round((bot.food   / 20) * 100)
 
     const active = ['following','exploring','gathering','going_to','attacking','collecting','crafting','building'].includes(state.goal)
 
-    // Low HP while doing something — cancel task and rest (health regen when idle)
     if (state.energy <= 15 && active) {
-      cancelCurrentTask()  // atomically supersedes ownership + stops movement
+      cancelCurrentTask()
       setGoal('resting', { source: 'state_loop', reason: 'low_hp' })
-      safeChat('Low health. Pulling back.')
+      // safeChat('Low health. Pulling back.')
       rememberEvent(memory, 'low_health', { hp: bot.health })
     }
 
-    // Recovered to 80% HP — resume normal operation (and follow if we were)
     if (state.goal === 'resting' && state.energy >= 80) {
       setGoal(state.followTarget ? 'following' : 'idle', { source: 'state_loop', reason: 'rest_recovery' })
-      safeChat('Health up. Ready.')
+      // safeChat('Health up. Ready.')
       log.info('rest_recovery', { resumedGoal: state.goal, followTarget: state.followTarget })
     }
 
-    // Auto-eat when hungry and food is available — fires once per state tick
     if (bot.food <= 14 && !taskBusy && tasks.FOOD_PRIORITY.some(f => bot.inventory.items().some(i => i.name === f))) {
       runTask('eating', tasks.taskEatFood, { silent: true })
     }
 
     tryAutonomous()
 
-    // Periodic structured state snapshot for TUI / postmortem.
-    // This is the canonical record of "what was the bot doing at time T?"
     if (!startStateLoop._tickCounter) startStateLoop._tickCounter = 0
     startStateLoop._tickCounter++
-    if (startStateLoop._tickCounter % 2 === 0) {  // every 2s
+    if (startStateLoop._tickCounter % 2 === 0) {
       const pos = bot.entity?.position
       const posValid = pos && !isNaN(pos.x) && !isNaN(pos.y) && !isNaN(pos.z)
       if (posValid) {
         startStateLoop._lastValidPos = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }
       }
 
-      // Compute emotion summary from anger map
       let topAnger = null
       let totalAnger = 0
       for (const [name, rec] of anger.entries()) {
@@ -998,35 +824,27 @@ function startStateLoop() {
         : 'calm'
 
       log.trace('state', {
-        // Basic
         goal: state.goal,
         hp: Number(bot.health.toFixed(1)),
         food: bot.food,
         pos: startStateLoop._lastValidPos || null,
         inventory: bot.inventory.items().slice(0, 16).map(i => `${i.name}x${i.count}`),
-        // Concurrency
         busy: taskBusy,
         watchdogActive: !!(currentTaskContext?.watchdog),
         currentTaskGoal: currentTaskContext?.goalName || null,
-        // Emotional
         anger: anger.size,
         topAngerLevel: topAnger ? Number(topAnger.level.toFixed(1)) : 0,
         topAngerWith: topAnger?.name || null,
         emotion,
-        // Behaviour
         followTarget: state.followTarget,
         combatMode: state.goal === 'attacking',
-        // Pathfinder state
         pathActive: !!(bot.pathfinder?.goal),
         isMoving: !!bot.pathfinder?.isMoving?.(),
-        // Damage pipeline
-        damageState:         damagePipeline?.getDamageState() ?? 'safe',     // safe | hurt | reacting
-        recentDamageHits:    damagePipeline?.getDamageWindowSize() ?? 0,      // events in current 1.5s window
+        damageState:         damagePipeline?.getDamageState() ?? 'safe',
+        recentDamageHits:    damagePipeline?.getDamageWindowSize() ?? 0,
         msSinceLastReaction: damagePipeline ? Date.now() - damagePipeline.getLastReactionAt() : null,
         knownHazardZones:    damagePipeline?.getHazardZonesCount() ?? 0,
-        // Recovery
         recoveryAttempts,
-        // Anti-spam
         cooldowns: damagePipeline?.getCooldowns() ?? { hitChat: 0, counterPunch: 0, reaction: 0 },
       })
     }
@@ -1035,40 +853,33 @@ function startStateLoop() {
 
 // ── Agent Loop (250 ms) ────────────────────────────────────────────────────────
 
-// Goals that block auto-follow-resume — bot must finish evading/fighting/resting first.
 const FOLLOW_BLOCK_GOALS = new Set(['evading', 'fleeing', 'attacking', 'resting'])
 
 function startAgentLoop() {
   let prevGoal = 'idle'
-  let lostTicks = 0           // grace period before "Lost you"
+  let lostTicks = 0
   let prevFollowTarget = null
   let lookTick = 0
-  let followRefreshTicks = 0  // re-issue follow goal periodically — recovers from stuck pathfinder
+  let followRefreshTicks = 0
   let stuckCheckTicks = 0
   let lastBotPos = null
   let stuckTicks = 0
 
   setInterval(() => {
-    // Advance entity liveness state machine — must run every 250ms tick.
     liveness.tick()
 
-    // Auto-resume follow if we have a follow target but no active task or goal.
-    // This survives ALL interruptions — counter-attacks, auto-eat, autonomous tasks, etc.
-    // Guard: never resume following while the bot is evading, fleeing, attacking, or
-    // resting — these goals must run to completion before the follow loop re-engages.
     if (state.followTarget && state.goal === 'idle' && !taskBusy && !FOLLOW_BLOCK_GOALS.has(state.goal)) {
       log.info('follow_auto_resumed', { target: state.followTarget, prevGoal })
       setGoal('following', { source: 'agent_loop', reason: 'follow_auto_resume' })
     }
 
-    // Natural look — only when not busy, at reduced rate so Ember doesn't robotically stare
     lookTick++
     if (!taskBusy) {
       let lookTarget = null
       if (state.goal === 'following' && lookTick % 12 === 0) {
-        lookTarget = getPlayer(state.followTarget)     // glance every ~3s while following
+        lookTarget = getPlayer(state.followTarget)
       } else if (state.goal === 'idle' && lookTick % 20 === 0) {
-        lookTarget = getNearestPlayer()                // rare ambient glance every ~5s
+        lookTarget = getNearestPlayer()
       }
       if (lookTarget) {
         try { bot.lookAt(lookTarget.entity.position.offset(0, lookTarget.entity.height, 0)) } catch {}
@@ -1088,7 +899,7 @@ function startAgentLoop() {
           bot.clearControlStates()
           setGoal('idle', { source: 'agent_loop', reason: 'follow_lost' })
           state.followTarget = null
-          safeChat('Lost you.')
+          // safeChat('Lost you.')
           log.info('follow_lost', { target: prevFollowTarget })
           lostTicks = 0
         }
@@ -1096,10 +907,6 @@ function startAgentLoop() {
         lostTicks = 0
         followRefreshTicks++
 
-        // Re-issue follow goal:
-        //   1. on transition into following
-        //   2. on follow-target change
-        //   3. periodically every 10s (recover from pathfinder hangs caused by knockback, NaN, etc.)
         const shouldReissue =
           prevGoal !== 'following' ||
           prevFollowTarget !== state.followTarget ||
@@ -1110,10 +917,8 @@ function startAgentLoop() {
           movement.follow(target.entity, 2, movement.PRIORITY.LOW, 'follow')
         }
 
-        // Stuck detection: tighten to ~4s of no movement.
-        // Sample every 1s (4 ticks) and require 4 consecutive failed samples.
         stuckCheckTicks++
-        if (stuckCheckTicks >= 4) {  // every 1s
+        if (stuckCheckTicks >= 4) {
           stuckCheckTicks = 0
           const pos = bot.entity?.position
           if (pos && lastBotPos && !isNaN(pos.x) && !isNaN(pos.z)) {
@@ -1121,7 +926,7 @@ function startAgentLoop() {
             const targetDist = pos.distanceTo(target.entity.position)
             if (targetDist > 3 && moved < 0.3) {
               stuckTicks++
-              if (stuckTicks >= 4) {  // 4 × 1s = 4s of no movement
+              if (stuckTicks >= 4) {
                 log.warn('follow_stuck_reset', { targetDist, moved, target: state.followTarget })
                 movement.forceStop('stuck')
                 bot.clearControlStates()
@@ -1164,7 +969,6 @@ function getNearestPlayer() {
   return nearest
 }
 
-// Look up a specific player by name (for follow target tracking)
 function getPlayer(username) {
   if (!username) return null
   const p = bot.players[username]
@@ -1175,7 +979,6 @@ function getPlayer(username) {
 // ── Decision Pipeline ──────────────────────────────────────────────────────────
 
 async function handleMessage(username, message) {
-  // INSULT CHECK — runs BEFORE LLM, always
   if (detectInsult(message)) {
     bumpAnger(username, 1, 'insulted me')
     const rec = anger.get(username)
@@ -1250,7 +1053,7 @@ function executeAction(result, username, groundedState) {
   switch (result.action) {
 
     case 'follow':
-      state.followTarget = username  // track who specifically — survives other players joining
+      state.followTarget = username
       setGoal('following', { source: 'llm', reason: 'action=follow' })
       state.idleTicks = 0
       rememberKnowledge(memory, 'following_player', username)
@@ -1376,7 +1179,6 @@ function fallbackCommand(username, message) {
 
 bot.on('chat', (username, message) => {
   if (username === BOT_NAME) return
-  // Ignore other bot instances: their spawn announcements and busy responses
   if (/online \(.+\)\.?$/.test(message)) return
   if (message === 'Hold on...' || message === 'LLM offline — using fallback commands.') return
   try {
@@ -1389,8 +1191,6 @@ bot.on('chat', (username, message) => {
 })
 
 // ── Exit reason persistence ───────────────────────────────────────────────────
-// Written before each exit so botSupervisor.js can classify the restart.
-// Consumed (and deleted) by the supervisor on the next launch.
 
 const EXIT_REASON_PATH = path.join(__dirname, 'exit_reason.json')
 const RECOVERY_CHAIN_ID = process.env.RECOVERY_CHAIN_ID || null
@@ -1415,7 +1215,7 @@ bot.on('kicked', reason => {
   const r = typeof reason === 'string' ? reason : JSON.stringify(reason)
   log.fatal('kicked', { reason: r })
   writeExitReason('kicked')
-  setTimeout(() => process.exit(0), 200)  // give logger time to flush
+  setTimeout(() => process.exit(0), 200)
 })
 bot.on('end', reason => {
   const r = String(reason)
